@@ -1,11 +1,17 @@
-"""Student formatting/emission task with provided safe handler infrastructure."""
+
+"""Safe structured JSONL security logging."""
+
+import json
 import logging
+from dataclasses import fields
 from logging.handlers import RotatingFileHandler
 import sys
 from threading import RLock
 from uuid import uuid4
-from .events import Event
+
+from .events import Event, EVENT_LEVELS
 from .settings import LogSettings
+
 
 SAFE_FAILURE = "security log write failed\n"
 
@@ -15,25 +21,40 @@ def report_failure() -> None:
         sys.stderr.write(SAFE_FAILURE)
         sys.stderr.flush()
     except Exception:
-        pass  # Never expose the event, traceback, file path or another exception.
+        pass
 
 
 class JsonLineFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
-        """Use ONLY record.security_event (Event), plus catalog level.
+        event = getattr(record, "security_event", None)
 
-        Return one JSON object, no trailing newline, ensure_ascii=False,
-        allow_nan=False. Never use record.getMessage()/exc_info/stack_info,
-        repr(record), request bodies, headers, query strings or arbitrary extra.
-        JSON encoding escapes CR/LF; do not build JSON by concatenating strings.
-        """
-        raise NotImplementedError("TODO: allowlisted structured JSON formatter")
+        if not isinstance(event, Event):
+            raise TypeError("security event required")
+
+        payload = {
+            field.name: getattr(event, field.name)
+            for field in fields(Event)
+        }
+
+        payload["level"] = EVENT_LEVELS[event.event]
+
+        return json.dumps(
+            payload,
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+        )
 
 
 class SafeRotatingHandler(RotatingFileHandler):
     def __init__(self, settings: LogSettings):
-        super().__init__(settings.path, maxBytes=settings.max_bytes,
-                         backupCount=settings.backup_count, encoding="utf-8", delay=False)
+        super().__init__(
+            settings.path,
+            maxBytes=settings.max_bytes,
+            backupCount=settings.backup_count,
+            encoding="utf-8",
+            delay=False,
+        )
         self.failures = 0
 
     def handleError(self, record):
@@ -43,24 +64,52 @@ class SafeRotatingHandler(RotatingFileHandler):
 
 class EventSink:
     def __init__(self, settings: LogSettings):
-        settings.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.handler = SafeRotatingHandler(settings)  # OSError prevents startup.
+        settings.path.parent.mkdir(
+            parents=True,
+            exist_ok=True,
+            mode=0o700,
+        )
+
+        self.handler = SafeRotatingHandler(settings)
         self.handler.setFormatter(JsonLineFormatter())
-        self.logger = logging.getLogger("digital-dean.security." + uuid4().hex)
+
+        self.logger = logging.getLogger(
+            "digital-dean.security." + uuid4().hex
+        )
         self.logger.setLevel(logging.INFO)
         self.logger.propagate = False
         self.logger.addHandler(self.handler)
+
         self.lock = RLock()
         self.closed = False
 
     def emit(self, event: Event) -> bool:
-        """Serialize with lock; emit catalog level and extra={'security_event':event}.
+        if not isinstance(event, Event):
+            raise TypeError("security event required")
 
-        True iff this emission succeeded; compare handler.failures under lock.
-        Reject non-Event objects. No secrets in exception reporting. A closed
-        sink returns False, never reopens or silently claims success.
-        """
-        raise NotImplementedError("TODO: safe bounded event emission")
+        with self.lock:
+            if self.closed:
+                return False
+
+            before = self.handler.failures
+
+            try:
+                level = getattr(
+                    logging,
+                    EVENT_LEVELS[event.event],
+                )
+
+                self.logger.log(
+                    level,
+                    "",
+                    extra={"security_event": event},
+                )
+
+                return self.handler.failures == before
+
+            except Exception:
+                report_failure()
+                return False
 
     def close(self) -> None:
         with self.lock:
@@ -71,7 +120,6 @@ class EventSink:
 
 
 def safe_emit(sink: EventSink, event: Event) -> bool:
-    """After COMMIT, an event failure must not pretend the DB was rolled back."""
     try:
         return sink.emit(event)
     except Exception:
