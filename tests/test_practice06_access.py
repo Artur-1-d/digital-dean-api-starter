@@ -199,6 +199,6 @@ def test_no_legacy_bypass_or_user_delete(p06_lab):
                  "/api/v1/hash-benchmark-results"):
         assert client.get(path).status_code == 404
     schema = client.get("/openapi.json").json()
-    assert schema["info"]["version"] == "0.7.0"
+    assert schema["info"]["version"] == "0.8.0"
     assert schema["paths"]["/api/v1/courses"]["get"]["security"]
     assert client.get("/health").json() == {"status":"ok"}

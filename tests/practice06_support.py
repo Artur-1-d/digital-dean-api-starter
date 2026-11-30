@@ -1,5 +1,7 @@
 """Independent synthetic database per test; never the application's runtime DB."""
 import importlib
+from app.practice08.limiter import FixedWindowLimiter
+from app.practice08.settings import LimitSettings
 import secrets
 import sqlite3
 import pytest
@@ -61,6 +63,10 @@ def p06_lab(tmp_path, monkeypatch, p06_seed, p06_settings):
     monkeypatch.setenv("DEAN_JWT_SECRET_HEX", p06_settings.key.hex())
     # The student's actual existing application must be integrated, not a replacement test app.
     app = importlib.import_module("app.main").app
+    previous_limiter = app.state.practice08_limiter
+    app.state.practice08_limiter = FixedWindowLimiter(
+        LimitSettings(1000, 60)
+    )
     from app.practice06.router import get_service, get_security_settings
     app.dependency_overrides[get_service] = lambda: DeanService(path)
     app.dependency_overrides[get_security_settings] = lambda: p06_settings
@@ -68,6 +74,7 @@ def p06_lab(tmp_path, monkeypatch, p06_seed, p06_settings):
         with TestClient(app, raise_server_exceptions=False) as client:
             yield client, path, dict(ids), p06_settings
     finally:
+        app.state.practice08_limiter = previous_limiter
         app.dependency_overrides.pop(get_service, None)
         app.dependency_overrides.pop(get_security_settings, None)
 

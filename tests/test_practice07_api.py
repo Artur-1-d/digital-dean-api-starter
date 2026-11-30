@@ -158,7 +158,7 @@ def test_validation_and_unmatched_path_do_not_leak(p07_lab):
 
 def test_no_new_audit_http_access_or_routes(p07_lab):
     client=p07_lab[0]
-    schema=client.get('/openapi.json').json();assert schema['info']['version']=='0.7.0'
+    schema=client.get('/openapi.json').json();assert schema['info']['version']=='0.8.0'
     assert not any('audit' in name or 'logs' in name for name in schema['paths'])
     operations=[(p,m) for p,v in schema['paths'].items() for m in v if m in {'get','post','put','patch','delete'}]
     assert len(operations)==21

@@ -1,5 +1,7 @@
 """Isolated synthetic databases/logs; the student's actual integrated application."""
 import importlib
+from app.practice08.limiter import FixedWindowLimiter
+from app.practice08.settings import LimitSettings
 import json
 import sqlite3
 import pytest
@@ -42,6 +44,10 @@ def p07_lab(tmp_path,monkeypatch,p07_db,p06_settings):
     monkeypatch.setenv('DEAN_JWT_SECRET_HEX',p06_settings.key.hex())
     monkeypatch.setenv('DEAN_SECURITY_LOG_PATH',str(log_path))
     app=importlib.import_module('app.main').app
+    previous_limiter = app.state.practice08_limiter
+    app.state.practice08_limiter = FixedWindowLimiter(
+        LimitSettings(1000, 60)
+    )
     assert getattr(app.state,'practice07_installed',False),'integrate the actual existing app'
     from app.practice06.router import get_service,get_security_settings
     app.state.practice07_sink.close()
@@ -52,6 +58,7 @@ def p07_lab(tmp_path,monkeypatch,p07_db,p06_settings):
         with TestClient(app,raise_server_exceptions=False) as client:
             yield client,path,ids,p06_settings,log_path
     finally:
+        app.state.practice08_limiter = previous_limiter
         app.dependency_overrides.pop(get_service,None)
         app.dependency_overrides.pop(get_security_settings,None)
         app.state.practice07_sink.close()
