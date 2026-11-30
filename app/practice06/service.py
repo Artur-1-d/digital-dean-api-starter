@@ -5,6 +5,9 @@ from pathlib import Path
 from contextlib import contextmanager
 
 from app.db.connection import open_database, write_transaction
+from app.practice07.context import CURRENT, audit_for_actor
+from app.practice07.hooks import emit_domain
+from app.practice07.database import open_audited_database
 from app.schemas.user_account import UserCreate, UserPublic
 from app.security.passwords import make_password_record, verify_password
 
@@ -28,8 +31,14 @@ class DeanService:
         self.database_path = Path(database_path)
 
     @contextmanager
-    def _transaction(self, write=False):
-        with open_database(self.database_path) as con:
+    def _transaction(self, write=False, actor_id=None):
+        if actor_id is not None and CURRENT.get() is not None:
+            connection = open_audited_database(
+                self.database_path, audit_for_actor(actor_id)
+            )
+        else:
+            connection = open_database(self.database_path)
+        with connection as con:
             if write:
                 with write_transaction(con):
                     yield con
@@ -468,7 +477,7 @@ class DeanService:
             return [GradePublic(**dict(row)) for row in rows]
 
     def create_grade(self, actor_id, course_id, data):
-        with self._transaction(write=True) as con:
+        with self._transaction(write=True, actor_id=actor_id) as con:
             actor = self._authorize(
                 con, actor_id, Action.GRADE_WRITE
             )
@@ -499,15 +508,18 @@ class DeanService:
                 (data.student_id, actor_id, course_id, data.grade),
             )
 
-            return GradePublic(
+            result = GradePublic(
                 student_id=data.student_id,
                 teacher_id=actor_id,
                 course_id=course_id,
                 grade=data.grade,
             )
+        if CURRENT.get() is not None:
+            emit_domain("grade.created", "success", action="grade.create", course_id=course_id, student_id=data.student_id, committed=True)
+        return result
 
     def update_grade(self, actor_id, course_id, student_id, data):
-        with self._transaction(write=True) as con:
+        with self._transaction(write=True, actor_id=actor_id) as con:
             actor = self._authorize(
                 con, actor_id, Action.GRADE_WRITE
             )
@@ -516,7 +528,7 @@ class DeanService:
 
             row = con.execute(
                 """
-                SELECT 1 FROM grade
+                SELECT grade FROM grade
                 WHERE course_id = ?
                   AND student_id = ?
                   AND teacher_id = ?
@@ -532,6 +544,7 @@ class DeanService:
             if not self._enrolled(con, course_id, student_id):
                 raise Conflict()
 
+            changed = row["grade"] != data.grade
             con.execute(
                 """
                 UPDATE grade SET grade = ?
@@ -542,12 +555,15 @@ class DeanService:
                 (data.grade, course_id, student_id, actor_id),
             )
 
-            return GradePublic(
+            result = GradePublic(
                 student_id=student_id,
                 teacher_id=actor_id,
                 course_id=course_id,
                 grade=data.grade,
             )
+        if CURRENT.get() is not None:
+            emit_domain("grade.updated" if changed else "grade.unchanged", "success" if changed else "unchanged", action="grade.update", course_id=course_id, student_id=student_id, committed=True)
+        return result
 
     def own_grades(self, actor_id, limit, offset):
         with self._transaction() as con:
