@@ -5,7 +5,7 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
-from app.main import app
+from tests.legacy_app import app
 from app.repositories.student_repository import student_repository
 from app.schemas.secure_note import NoteCreate
 from app.security.keys import create_process_key

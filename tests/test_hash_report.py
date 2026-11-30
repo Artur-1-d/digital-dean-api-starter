@@ -130,7 +130,7 @@ def test_new_route_reads_valid_report(tmp_path, monkeypatch):
 
 
 def test_route_connected_to_same_existing_application():
-    from app.main import app
+    from tests.legacy_app import app
     assert PATH in TestClient(app).get("/openapi.json").json()["paths"]
 
 # TODO Add tests of YOUR variant, missing matrix rows, timezone and raw/JSON

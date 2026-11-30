@@ -4,7 +4,7 @@ from fastapi.testclient import TestClient
 
 from app.api.accounts import get_user_repository
 from app.db.initialize import initialize_database
-from app.main import app
+from tests.legacy_app import app
 from app.repositories.user_repository import UserRepository
 from app.schemas.user_account import UserCreate
 

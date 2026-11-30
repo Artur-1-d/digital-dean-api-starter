@@ -2,7 +2,7 @@
 import pytest
 
 from app.db.connection import open_database
-from app.main import app
+from tests.legacy_app import app
 from tests.practice05_support import (
     PASSWORD, PUBLIC_KEYS, account_client, account_data, account_database,
     account_repository,

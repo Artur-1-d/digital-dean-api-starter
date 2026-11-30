@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from app.main import app
+from tests.legacy_app import app
 from app.api import asymmetric_lab as lab
 
 

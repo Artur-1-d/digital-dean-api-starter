@@ -3,7 +3,7 @@ import pytest
 from pydantic import ValidationError
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
-from app.main import app
+from tests.legacy_app import app
 from app.api import asymmetric_lab as lab
 from app.schemas.asymmetric_report import Experiment
 
