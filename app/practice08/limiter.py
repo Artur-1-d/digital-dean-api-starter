@@ -1,5 +1,7 @@
-"""Student task: atomic constant-state admission window, before authentication."""
+
+"""Atomic constant-state admission window before authentication."""
 from dataclasses import dataclass
+from math import ceil, isfinite
 from threading import RLock
 from time import monotonic
 from typing import Callable
@@ -24,6 +26,7 @@ class FixedWindowLimiter:
                  clock: Callable[[], float] = monotonic):
         if not isinstance(settings, LimitSettings) or not callable(clock):
             raise TypeError("settings and clock required")
+
         self.settings, self.clock = settings, clock
         self._lock = RLock()
         self._started = None
@@ -31,13 +34,35 @@ class FixedWindowLimiter:
         self._used = 0
 
     def admit(self) -> Decision:
-        """TODO under one lock: read/check clock, renew expired window, decide.
+        with self._lock:
+            now = self.clock()
 
-        Clock is finite nonnegative int/float, never bool; backward time raises
-        ValueError without resetting the policy. The first allowed call starts
-        [start,start+T). First N calls allowed; others denied with ceil(remaining)
-        at least1. Rejected calls neither increase _used nor move _started.
-        No sleep, body/login/IP storage, database, callbacks, or public reset.
-        State belongs to this object, shared by all matched requests in ONE app.
-        """
-        raise NotImplementedError("TODO: atomic fixed admission window")
+            if type(now) not in (int, float):
+                raise ValueError("invalid monotonic clock")
+
+            if now < 0 or (
+                type(now) is float and not isfinite(now)
+            ):
+                raise ValueError("invalid monotonic clock")
+
+            if self._last is not None and now < self._last:
+                raise ValueError("monotonic clock moved backwards")
+
+            self._last = now
+
+            if (
+                self._started is None
+                or now - self._started >= self.settings.window_seconds
+            ):
+                self._started = now
+                self._used = 0
+
+            if self._used < self.settings.max_attempts:
+                self._used += 1
+                return Decision(True, 0)
+
+            elapsed = now - self._started
+            remaining = self.settings.window_seconds - elapsed
+            retry_after = max(1, ceil(remaining))
+
+            return Decision(False, retry_after)
