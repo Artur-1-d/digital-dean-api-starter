@@ -1,97 +1,565 @@
-"""Student business logic; all writes recheck the actor INSIDE their transaction."""
+"""Transactional business logic for Practice 06."""
+
+import sqlite3
 from pathlib import Path
+from contextlib import contextmanager
+
+from app.db.connection import open_database, write_transaction
 from app.schemas.user_account import UserCreate, UserPublic
+from app.security.passwords import make_password_record, verify_password
+
 from .models import (
-    Principal, Me, CourseInput, CoursePublic, GradeCreate, GradeChange,
-    GradePublic, EnrollmentPublic,
+    Role, Principal, Me, CourseInput, CoursePublic,
+    GradeCreate, GradeChange, GradePublic, EnrollmentPublic,
 )
+
+from .policy import (
+    Action, role_allows, AuthenticationRequired,
+    Forbidden, NotFound, Conflict,
+)
+
+
+USER_FIELDS = "id, name, email, login, status_id"
+GRADE_FIELDS = "student_id, teacher_id, course_id, grade"
 
 
 class DeanService:
     def __init__(self, database_path: Path):
         self.database_path = Path(database_path)
 
-    def authenticate(self, login: str, password: str) -> int:
-        """Correct existing P5 verifier AND active status; else AuthenticationRequired.
-        Return id, NOT a token. Missing role does not make a password incorrect.
-        """
-        raise NotImplementedError("TODO: active credential verification")
+    @contextmanager
+    def _transaction(self, write=False):
+        with open_database(self.database_path) as con:
+            if write:
+                with write_transaction(con):
+                    yield con
+            else:
+                con.execute("BEGIN")
+                try:
+                    yield con
+                    con.execute("COMMIT")
+                except BaseException:
+                    if con.in_transaction:
+                        con.execute("ROLLBACK")
+                    raise
 
-    def principal(self, user_id: int) -> Principal:
-        """Current active user + exactly one known DB role.
-        Missing/inactive -> AuthenticationRequired; no/multiple/unknown role -> Forbidden.
-        """
-        raise NotImplementedError("TODO: current database identity")
+    def _role(self, con, user_id):
+        rows = con.execute(
+            """
+            SELECT r.name
+            FROM user_role ur
+            JOIN role r ON r.id = ur.role_id
+            WHERE ur.user_id = ?
+            """,
+            (user_id,),
+        ).fetchall()
 
-    def me(self, actor_id: int) -> Me:
-        raise NotImplementedError("TODO: safe current identity")
+        if len(rows) != 1:
+            raise Forbidden()
 
-    def list_users(self, actor_id: int, limit: int, offset: int) -> list[UserPublic]:
-        raise NotImplementedError("TODO: admin only, safe fields")
+        try:
+            return Role(rows[0]["name"])
+        except ValueError:
+            raise Forbidden() from None
 
-    def get_user(self, actor_id: int, user_id: int) -> UserPublic:
-        raise NotImplementedError("TODO: admin only, safe fields or NotFound")
+    def _principal(self, con, user_id):
+        row = con.execute(
+            'SELECT status_id FROM "user" WHERE id = ?',
+            (user_id,),
+        ).fetchone()
 
-    def create_user(self, actor_id: int, data: UserCreate) -> UserPublic:
-        """Admin only; keep P5 hash/salt; no automatic role. Duplicate -> Conflict.
-        Compute password outside write lock, then recheck admin and insert atomically.
-        """
-        raise NotImplementedError("TODO: guarded registration")
+        if row is None or row["status_id"] != 1:
+            raise AuthenticationRequired()
 
-    def set_status(self, actor_id: int, user_id: int, status_id: int) -> UserPublic:
-        raise NotImplementedError("TODO: admin only; only status changes")
+        return Principal(
+            id=user_id,
+            role=self._role(con, user_id),
+        )
 
-    def list_courses(self, actor_id: int, limit: int, offset: int) -> list[CoursePublic]:
-        """Manager all; teacher assigned; student enrolled; admin Forbidden."""
-        raise NotImplementedError("TODO: scoped query, not client-side filtering")
+    def _authorize(self, con, actor_id, action):
+        actor = self._principal(con, actor_id)
 
-    def get_course(self, actor_id: int, course_id: int) -> CoursePublic:
-        raise NotImplementedError("TODO: visible course or NotFound")
+        if not role_allows(actor.role, action):
+            raise Forbidden()
 
-    def create_course(self, actor_id: int, data: CourseInput) -> CoursePublic:
-        raise NotImplementedError("TODO: manager only")
+        return actor
 
-    def update_course(self, actor_id: int, course_id: int, data: CourseInput) -> CoursePublic:
-        raise NotImplementedError("TODO: manager only; course name")
+    def authenticate(self, login, password):
+        with self._transaction() as con:
+            row = con.execute(
+                """
+                SELECT id, password, salt, status_id
+                FROM "user"
+                WHERE login = ?
+                """,
+                (login,),
+            ).fetchone()
 
-    def delete_course(self, actor_id: int, course_id: int) -> None:
-        """Manager; grade references -> Conflict with FULL rollback. No grades -> delete."""
-        raise NotImplementedError("TODO: guarded course deletion")
+            if row is None:
+                raise AuthenticationRequired()
 
-    def assign_teacher(self, actor_id: int, course_id: int, user_id: int) -> EnrollmentPublic:
-        """Manager; target must have exactly teacher role; repeat -> same200 result."""
-        raise NotImplementedError("TODO: parameterized idempotent assignment")
+            valid = verify_password(
+                password,
+                row["password"],
+                row["salt"],
+            )
 
-    def remove_teacher(self, actor_id: int, course_id: int, user_id: int) -> None:
-        """Manager; missing course404; absent link204; historical grades stay."""
-        raise NotImplementedError("TODO: remove assignment, NOT grades")
+            if not valid or row["status_id"] != 1:
+                raise AuthenticationRequired()
 
-    def enroll_student(self, actor_id: int, course_id: int, user_id: int) -> EnrollmentPublic:
-        """Manager OR assigned teacher; target student role. Repeat -> same200 result."""
-        raise NotImplementedError("TODO: role plus current course relationship")
+            return row["id"]
 
-    def withdraw_student(self, actor_id: int, course_id: int, user_id: int) -> None:
-        """Manager only; absent link204; preserve all grades."""
-        raise NotImplementedError("TODO: enrollment removal only")
+    def principal(self, user_id):
+        with self._transaction() as con:
+            return self._principal(con, user_id)
 
-    def list_grades(self, actor_id: int, course_id: int, limit: int,
-                    offset: int) -> list[GradePublic]:
-        """Manager all for course; assigned teacher ONLY self-authored grades."""
-        raise NotImplementedError("TODO: scope in SQL, preserve ownership")
+    def me(self, actor_id):
+        with self._transaction() as con:
+            actor = self._principal(con, actor_id)
 
-    def create_grade(self, actor_id: int, course_id: int, data: GradeCreate) -> GradePublic:
-        """Assigned teacher + enrolled target with student role. Author=actor_id.
-        Duplicate student/course -> Conflict, NEVER overwrite another author.
-        """
-        raise NotImplementedError("TODO: guarded grade insertion")
+            row = con.execute(
+                'SELECT login FROM "user" WHERE id = ?',
+                (actor_id,),
+            ).fetchone()
 
-    def update_grade(self, actor_id: int, course_id: int, student_id: int,
-                     data: GradeChange) -> GradePublic:
-        """Assigned teacher + enrolled student + self-authored existing grade.
-        Invisible/other author's grade -> NotFound. No author change or upsert.
-        """
-        raise NotImplementedError("TODO: current assignment AND authorship")
+            return Me(
+                id=actor_id,
+                login=row["login"],
+                role=actor.role,
+                status_id=1,
+            )
 
-    def own_grades(self, actor_id: int, limit: int, offset: int) -> list[GradePublic]:
-        """Student only; filter student_id=actor_id, including withdrawn courses."""
-        raise NotImplementedError("TODO: historical personal grade query")
+    def _user(self, con, user_id):
+        row = con.execute(
+            f'SELECT {USER_FIELDS} FROM "user" WHERE id = ?',
+            (user_id,),
+        ).fetchone()
+
+        if row is None:
+            raise NotFound()
+
+        return UserPublic(**dict(row))
+
+    def list_users(self, actor_id, limit, offset):
+        with self._transaction() as con:
+            self._authorize(con, actor_id, Action.USER_READ)
+
+            rows = con.execute(
+                f'SELECT {USER_FIELDS} FROM "user" '
+                'ORDER BY id LIMIT ? OFFSET ?',
+                (limit, offset),
+            ).fetchall()
+
+            return [UserPublic(**dict(row)) for row in rows]
+
+    def get_user(self, actor_id, user_id):
+        with self._transaction() as con:
+            self._authorize(con, actor_id, Action.USER_READ)
+            return self._user(con, user_id)
+
+    def create_user(self, actor_id, data):
+        with self._transaction() as con:
+            self._authorize(con, actor_id, Action.USER_CREATE)
+
+        record, salt = make_password_record(
+            data.password.get_secret_value()
+        )
+
+        try:
+            with self._transaction(write=True) as con:
+                self._authorize(con, actor_id, Action.USER_CREATE)
+
+                cursor = con.execute(
+                    """
+                    INSERT INTO "user"
+                    (name, email, login, password, salt, status_id)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        data.name,
+                        str(data.email),
+                        data.login,
+                        record,
+                        salt,
+                        data.status_id,
+                    ),
+                )
+
+                return self._user(con, cursor.lastrowid)
+
+        except sqlite3.IntegrityError as exc:
+            if exc.sqlite_errorcode == sqlite3.SQLITE_CONSTRAINT_UNIQUE:
+                raise Conflict() from None
+            raise
+
+    def set_status(self, actor_id, user_id, status_id):
+        with self._transaction(write=True) as con:
+            self._authorize(con, actor_id, Action.USER_STATUS)
+            self._user(con, user_id)
+
+            if type(status_id) is not int or status_id not in (0, 1, 2):
+                raise Conflict()
+
+            con.execute(
+                'UPDATE "user" SET status_id = ? '
+                'WHERE id = ? AND status_id != ?',
+                (status_id, user_id, status_id),
+            )
+
+            return self._user(con, user_id)
+
+    def _course(self, con, course_id):
+        row = con.execute(
+            "SELECT id, name FROM course WHERE id = ?",
+            (course_id,),
+        ).fetchone()
+
+        if row is None:
+            raise NotFound()
+
+        return CoursePublic(**dict(row))
+
+    def _assigned(self, con, course_id, teacher_id):
+        return con.execute(
+            """
+            SELECT 1 FROM course_teacher
+            WHERE course_id = ? AND teacher_id = ?
+            """,
+            (course_id, teacher_id),
+        ).fetchone() is not None
+
+    def _enrolled(self, con, course_id, student_id):
+        return con.execute(
+            """
+            SELECT 1 FROM course_student
+            WHERE course_id = ? AND student_id = ?
+            """,
+            (course_id, student_id),
+        ).fetchone() is not None
+
+    def _visible_course(self, con, actor, course_id):
+        course = self._course(con, course_id)
+
+        if actor.role == Role.MANAGER:
+            return course
+
+        if actor.role == Role.TEACHER:
+            if self._assigned(con, course_id, actor.id):
+                return course
+
+        if actor.role == Role.STUDENT:
+            if self._enrolled(con, course_id, actor.id):
+                return course
+
+        raise NotFound()
+
+    def list_courses(self, actor_id, limit, offset):
+        with self._transaction() as con:
+            actor = self._authorize(
+                con, actor_id, Action.COURSE_READ
+            )
+
+            if actor.role == Role.MANAGER:
+                rows = con.execute(
+                    """
+                    SELECT id, name FROM course
+                    ORDER BY id LIMIT ? OFFSET ?
+                    """,
+                    (limit, offset),
+                ).fetchall()
+
+            elif actor.role == Role.TEACHER:
+                rows = con.execute(
+                    """
+                    SELECT c.id, c.name
+                    FROM course c
+                    JOIN course_teacher ct ON ct.course_id = c.id
+                    WHERE ct.teacher_id = ?
+                    ORDER BY c.id LIMIT ? OFFSET ?
+                    """,
+                    (actor_id, limit, offset),
+                ).fetchall()
+
+            else:
+                rows = con.execute(
+                    """
+                    SELECT c.id, c.name
+                    FROM course c
+                    JOIN course_student cs ON cs.course_id = c.id
+                    WHERE cs.student_id = ?
+                    ORDER BY c.id LIMIT ? OFFSET ?
+                    """,
+                    (actor_id, limit, offset),
+                ).fetchall()
+
+            return [CoursePublic(**dict(row)) for row in rows]
+
+    def get_course(self, actor_id, course_id):
+        with self._transaction() as con:
+            actor = self._authorize(
+                con, actor_id, Action.COURSE_READ
+            )
+            return self._visible_course(con, actor, course_id)
+
+    def create_course(self, actor_id, data):
+        with self._transaction(write=True) as con:
+            self._authorize(con, actor_id, Action.COURSE_WRITE)
+
+            cursor = con.execute(
+                "INSERT INTO course(name) VALUES (?)",
+                (data.name,),
+            )
+
+            return self._course(con, cursor.lastrowid)
+
+    def update_course(self, actor_id, course_id, data):
+        with self._transaction(write=True) as con:
+            self._authorize(con, actor_id, Action.COURSE_WRITE)
+            self._course(con, course_id)
+
+            con.execute(
+                "UPDATE course SET name = ? WHERE id = ?",
+                (data.name, course_id),
+            )
+
+            return self._course(con, course_id)
+
+    def delete_course(self, actor_id, course_id):
+        with self._transaction(write=True) as con:
+            self._authorize(con, actor_id, Action.COURSE_WRITE)
+            self._course(con, course_id)
+
+            row = con.execute(
+                "SELECT 1 FROM grade WHERE course_id = ? LIMIT 1",
+                (course_id,),
+            ).fetchone()
+
+            if row is not None:
+                raise Conflict()
+
+            con.execute(
+                "DELETE FROM course_teacher WHERE course_id = ?",
+                (course_id,),
+            )
+
+            con.execute(
+                "DELETE FROM course_student WHERE course_id = ?",
+                (course_id,),
+            )
+
+            con.execute(
+                "DELETE FROM course WHERE id = ?",
+                (course_id,),
+            )
+
+    def _target_role(self, con, user_id, expected):
+        self._user(con, user_id)
+
+        try:
+            role = self._role(con, user_id)
+        except Forbidden:
+            raise Conflict() from None
+
+        if role != expected:
+            raise Conflict()
+
+    def assign_teacher(self, actor_id, course_id, user_id):
+        with self._transaction(write=True) as con:
+            self._authorize(con, actor_id, Action.TEACHER_ASSIGN)
+            self._course(con, course_id)
+            self._target_role(con, user_id, Role.TEACHER)
+
+            con.execute(
+                """
+                INSERT INTO course_teacher(course_id, teacher_id)
+                VALUES (?, ?)
+                ON CONFLICT(course_id, teacher_id) DO NOTHING
+                """,
+                (course_id, user_id),
+            )
+
+            return EnrollmentPublic(
+                course_id=course_id,
+                user_id=user_id,
+                role="teacher",
+            )
+
+    def remove_teacher(self, actor_id, course_id, user_id):
+        with self._transaction(write=True) as con:
+            self._authorize(con, actor_id, Action.TEACHER_ASSIGN)
+            self._course(con, course_id)
+
+            con.execute(
+                """
+                DELETE FROM course_teacher
+                WHERE course_id = ? AND teacher_id = ?
+                """,
+                (course_id, user_id),
+            )
+
+    def enroll_student(self, actor_id, course_id, user_id):
+        with self._transaction(write=True) as con:
+            actor = self._authorize(
+                con, actor_id, Action.STUDENT_ENROLL
+            )
+
+            self._visible_course(con, actor, course_id)
+            self._target_role(con, user_id, Role.STUDENT)
+
+            con.execute(
+                """
+                INSERT INTO course_student(course_id, student_id)
+                VALUES (?, ?)
+                ON CONFLICT(course_id, student_id) DO NOTHING
+                """,
+                (course_id, user_id),
+            )
+
+            return EnrollmentPublic(
+                course_id=course_id,
+                user_id=user_id,
+                role="student",
+            )
+
+    def withdraw_student(self, actor_id, course_id, user_id):
+        with self._transaction(write=True) as con:
+            self._authorize(
+                con, actor_id, Action.STUDENT_WITHDRAW
+            )
+
+            self._course(con, course_id)
+
+            con.execute(
+                """
+                DELETE FROM course_student
+                WHERE course_id = ? AND student_id = ?
+                """,
+                (course_id, user_id),
+            )
+
+    def list_grades(self, actor_id, course_id, limit, offset):
+        with self._transaction() as con:
+            actor = self._authorize(
+                con, actor_id, Action.GRADE_READ
+            )
+
+            self._visible_course(con, actor, course_id)
+
+            if actor.role == Role.MANAGER:
+                rows = con.execute(
+                    f"""
+                    SELECT {GRADE_FIELDS} FROM grade
+                    WHERE course_id = ?
+                    ORDER BY student_id LIMIT ? OFFSET ?
+                    """,
+                    (course_id, limit, offset),
+                ).fetchall()
+
+            else:
+                rows = con.execute(
+                    f"""
+                    SELECT {GRADE_FIELDS} FROM grade
+                    WHERE course_id = ? AND teacher_id = ?
+                    ORDER BY student_id LIMIT ? OFFSET ?
+                    """,
+                    (course_id, actor_id, limit, offset),
+                ).fetchall()
+
+            return [GradePublic(**dict(row)) for row in rows]
+
+    def create_grade(self, actor_id, course_id, data):
+        with self._transaction(write=True) as con:
+            actor = self._authorize(
+                con, actor_id, Action.GRADE_WRITE
+            )
+
+            self._visible_course(con, actor, course_id)
+            self._target_role(con, data.student_id, Role.STUDENT)
+
+            if not self._enrolled(con, course_id, data.student_id):
+                raise Conflict()
+
+            existing = con.execute(
+                """
+                SELECT 1 FROM grade
+                WHERE course_id = ? AND student_id = ?
+                """,
+                (course_id, data.student_id),
+            ).fetchone()
+
+            if existing is not None:
+                raise Conflict()
+
+            con.execute(
+                """
+                INSERT INTO grade
+                (student_id, teacher_id, course_id, grade)
+                VALUES (?, ?, ?, ?)
+                """,
+                (data.student_id, actor_id, course_id, data.grade),
+            )
+
+            return GradePublic(
+                student_id=data.student_id,
+                teacher_id=actor_id,
+                course_id=course_id,
+                grade=data.grade,
+            )
+
+    def update_grade(self, actor_id, course_id, student_id, data):
+        with self._transaction(write=True) as con:
+            actor = self._authorize(
+                con, actor_id, Action.GRADE_WRITE
+            )
+
+            self._visible_course(con, actor, course_id)
+
+            row = con.execute(
+                """
+                SELECT 1 FROM grade
+                WHERE course_id = ?
+                  AND student_id = ?
+                  AND teacher_id = ?
+                """,
+                (course_id, student_id, actor_id),
+            ).fetchone()
+
+            if row is None:
+                raise NotFound()
+
+            self._target_role(con, student_id, Role.STUDENT)
+
+            if not self._enrolled(con, course_id, student_id):
+                raise Conflict()
+
+            con.execute(
+                """
+                UPDATE grade SET grade = ?
+                WHERE course_id = ?
+                  AND student_id = ?
+                  AND teacher_id = ?
+                """,
+                (data.grade, course_id, student_id, actor_id),
+            )
+
+            return GradePublic(
+                student_id=student_id,
+                teacher_id=actor_id,
+                course_id=course_id,
+                grade=data.grade,
+            )
+
+    def own_grades(self, actor_id, limit, offset):
+        with self._transaction() as con:
+            self._authorize(con, actor_id, Action.OWN_GRADES)
+
+            rows = con.execute(
+                f"""
+                SELECT {GRADE_FIELDS} FROM grade
+                WHERE student_id = ?
+                ORDER BY course_id LIMIT ? OFFSET ?
+                """,
+                (actor_id, limit, offset),
+            ).fetchall()
+
+            return [GradePublic(**dict(row)) for row in rows]
