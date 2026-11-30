@@ -5,6 +5,7 @@ from time import perf_counter
 from .context import CURRENT, new_request_context
 from .events import Event
 from .filelog import safe_emit
+from app.practice08.settings import LOGIN_PATH
 
 
 class SecurityLogMiddleware:
@@ -49,9 +50,12 @@ class SecurityLogMiddleware:
             await send(message)
 
         def emit(event, outcome):
-            route = getattr(scope.get("route"), "path", None)
-            if not isinstance(route, str) or len(route) > 256:
-                route = "<unmatched>"
+            if scope.get("practice08_route_template") == LOGIN_PATH:
+                route = LOGIN_PATH
+            else:
+                route = getattr(scope.get("route"), "path", None)
+                if not isinstance(route, str) or len(route) > 256:
+                    route = "<unmatched>"
 
             safe_emit(
                 current.sink,

@@ -2,11 +2,12 @@
 from fastapi import FastAPI
 from app.practice06.integration import install_practice06
 from app.practice07.integration import install_practice07
+from app.practice08.integration import install_practice08
 
 
 app = FastAPI(
     title="Digital Dean API",
-    version="0.7.0",
+    version="0.8.0",
     description="Навчальний API системи «Цифровий деканат»",
 )
 
@@ -18,3 +19,4 @@ def health() -> dict[str, str]:
 
 install_practice06(app)
 install_practice07(app)
+install_practice08(app)
